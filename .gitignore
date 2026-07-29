@@ -1,10 +1,8 @@
-# 下载数据与缓存（保留 data/swarm/{obs,pod,raw} 目录）
+# 下载数据（保留 data/swarm/{obs,pod} 目录占位）
 data/swarm/obs/*
 !data/swarm/obs/.gitkeep
 data/swarm/pod/*
 !data/swarm/pod/.gitkeep
-data/swarm/raw/**
-!data/swarm/raw/.gitkeep
 
 # Python
 __pycache__/

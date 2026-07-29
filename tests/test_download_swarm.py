@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import gzip
 import io
-import os
 import ssl
 import tempfile
-from datetime import date
 import unittest
 import zipfile
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
@@ -38,9 +37,9 @@ SP3 = (
 
 class NamingTest(unittest.TestCase):
     def test_output_filename_uses_requested_conventions(self) -> None:
-        self.assertEqual(output_filename("obs", "SWA", 152, 2025), "swa1520.25o")
+        self.assertEqual(output_filename("obs", "SWMA", 152, 2025), "swma1520.25o")
         self.assertEqual(
-            output_filename("pod", "SWC", 156, 2025), "SWC_2025156_POD.sp3"
+            output_filename("pod", "SWMC", 156, 2025), "SWMC_2025156_POD.sp3"
         )
 
 
@@ -48,7 +47,7 @@ class NormaliseProductTest(unittest.TestCase):
     def test_normalise_gzip_rinex_to_observation_filename(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             raw = Path(directory) / "source.rnx.gz"
-            target = Path(directory) / "swa1520.25o"
+            target = Path(directory) / "swma1520.25o"
             with gzip.open(raw, "wt", encoding="ascii") as handle:
                 handle.write(RINEX)
 
@@ -59,7 +58,7 @@ class NormaliseProductTest(unittest.TestCase):
     def test_normalise_zip_rinex_to_observation_filename(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             raw = Path(directory) / "source.ZIP"
-            target = Path(directory) / "swa1520.25o"
+            target = Path(directory) / "swma1520.25o"
             with zipfile.ZipFile(raw, "w") as archive:
                 archive.writestr("product.HDR", "metadata")
                 archive.writestr("product.rnx", RINEX)
@@ -71,7 +70,7 @@ class NormaliseProductTest(unittest.TestCase):
     def test_normalise_sp3_to_pod_filename(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             raw = Path(directory) / "source.sp3"
-            target = Path(directory) / "SWA_2025152_POD.sp3"
+            target = Path(directory) / "SWMA_2025152_POD.sp3"
             raw.write_text(SP3, encoding="ascii")
 
             normalise_product(raw, target, "pod")
@@ -81,7 +80,7 @@ class NormaliseProductTest(unittest.TestCase):
     def test_rejects_non_sp3_pod_instead_of_renaming_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             raw = Path(directory) / "source.txt"
-            target = Path(directory) / "SWA_2025152_POD.sp3"
+            target = Path(directory) / "SWMA_2025152_POD.sp3"
             raw.write_text("not an orbit product\n", encoding="ascii")
 
             with self.assertRaises(ProductFormatError):
@@ -91,32 +90,64 @@ class NormaliseProductTest(unittest.TestCase):
 
 
 class ProductDiscoveryTest(unittest.TestCase):
-    def test_discovers_observation_and_pod_from_their_official_directories(self) -> None:
+    def test_discovers_only_requested_product_kinds(self) -> None:
         class FakeFTP:
             def mlsd(self, directory: str):
-                satellite = {"Sat_A": "A", "Sat_B": "B", "Sat_C": "C"}[directory.rsplit("/", 1)[1]]
+                satellite = {"Sat_A": "A", "Sat_B": "B", "Sat_C": "C"}[
+                    directory.rsplit("/", 1)[1]
+                ]
                 if "GPSx_RO" in directory:
-                    return [(
-                        f"SW_OPER_GPS{satellite}_RO_1B_20250601T000000_20250601T235959_0602.ZIP",
+                    return [
+                        (
+                            f"SW_OPER_GPS{satellite}_RO_1B_20250601T000000_20250601T235959_0602.ZIP",
+                            {"type": "file"},
+                        )
+                    ]
+                return [
+                    (
+                        f"SW_OPER_SP3{satellite}COM_2__20250531T235942_20250601T235942_0201.ZIP",
                         {"type": "file"},
-                    )]
-                return [(
-                    f"SW_OPER_SP3{satellite}COM_2__20250531T235942_20250601T235942_0201.ZIP",
-                    {"type": "file"},
-                )]
+                    )
+                ]
 
-        products = discover_products(
+        obs_only = discover_products(
             FakeFTP(),
             "Level1b/Latest_baselines/GPSx_RO",
             "Level2daily/Latest_baselines/POD/RD",
-            ("SWA", "SWB", "SWC"),
+            ("SWMA", "SWMB", "SWMC"),
             date(2025, 6, 1),
             date(2025, 6, 1),
+            ("obs",),
+        )
+        self.assertEqual(len(obs_only), 3)
+        self.assertTrue(all(product.kind == "obs" for product in obs_only))
+        self.assertTrue(
+            any(
+                product.remote_path.endswith(
+                    "GPSA_RO_1B_20250601T000000_20250601T235959_0602.ZIP"
+                )
+                for product in obs_only
+            )
         )
 
-        self.assertEqual(len(products), 6)
-        self.assertTrue(any(product.remote_path.endswith("GPSA_RO_1B_20250601T000000_20250601T235959_0602.ZIP") for product in products))
-        self.assertTrue(any(product.remote_path.endswith("SP3CCOM_2__20250531T235942_20250601T235942_0201.ZIP") for product in products))
+        both = discover_products(
+            FakeFTP(),
+            "Level1b/Latest_baselines/GPSx_RO",
+            "Level2daily/Latest_baselines/POD/RD",
+            ("SWMA", "SWMB", "SWMC"),
+            date(2025, 6, 1),
+            date(2025, 6, 1),
+            ("obs", "pod"),
+        )
+        self.assertEqual(len(both), 6)
+        self.assertTrue(
+            any(
+                product.remote_path.endswith(
+                    "SP3CCOM_2__20250531T235942_20250601T235942_0201.ZIP"
+                )
+                for product in both
+            )
+        )
 
 
 class ProductDiscoveryCachingTest(unittest.TestCase):
@@ -149,9 +180,10 @@ class ProductDiscoveryCachingTest(unittest.TestCase):
             ftp,
             "Level1b/Latest_baselines/GPSx_RO",
             "Level2daily/Latest_baselines/POD/RD",
-            ("SWA",),
+            ("SWMA",),
             date(2025, 6, 1),
             date(2025, 6, 5),
+            ("obs", "pod"),
         )
 
         self.assertEqual(len(products), 10)
@@ -159,13 +191,14 @@ class ProductDiscoveryCachingTest(unittest.TestCase):
 
 
 class CfgResolveTest(unittest.TestCase):
-    def test_default_cfg_uses_raw_observation_product(self) -> None:
+    def test_default_cfg_downloads_obs_only(self) -> None:
         options = resolve_cfg({"username": "test@example.com", "password": "secret"})
 
         self.assertEqual(options["observation_root"], "Level1b/Latest_baselines/GPSx_RO")
         self.assertEqual(options["start"], date(2025, 6, 1))
         self.assertEqual(options["end"], date(2025, 6, 5))
-        self.assertEqual(options["satellites"], ("SWA", "SWB", "SWC"))
+        self.assertEqual(options["satellites"], ("SWMA", "SWMB", "SWMC"))
+        self.assertEqual(options["products"], ("obs",))
         self.assertEqual(options["output_root"], Path("data/swarm"))
 
     def test_cfg_override_merges_with_defaults(self) -> None:
@@ -175,25 +208,43 @@ class CfgResolveTest(unittest.TestCase):
                 "password": "secret",
                 "start": "2025-06-04",
                 "end": date(2025, 6, 4),
-                "satellites": ["SWA"],
+                "satellites": ["SWMA"],
+                "products": ["pod"],
             }
         )
 
         self.assertEqual(options["start"], date(2025, 6, 4))
         self.assertEqual(options["end"], date(2025, 6, 4))
-        self.assertEqual(options["satellites"], ("SWA",))
+        self.assertEqual(options["satellites"], ("SWMA",))
+        self.assertEqual(options["products"], ("pod",))
         self.assertEqual(options["pod_root"], "Level2daily/Latest_baselines/POD/RD")
+
+    def test_rejects_legacy_satellite_names(self) -> None:
+        with self.assertRaises(ValueError):
+            resolve_cfg(
+                {
+                    "username": "test@example.com",
+                    "password": "secret",
+                    "satellites": ["SWA"],
+                }
+            )
 
 
 class TLSConfigurationTest(unittest.TestCase):
     def test_insecure_connection_uses_unverified_context_only_when_requested(self) -> None:
         client = mock.Mock()
         insecure_context = mock.sentinel.insecure_context
-        with mock.patch("scripts.download_swarm.FTP_TLS", return_value=client) as ftp_tls, mock.patch(
-            "scripts.download_swarm.ssl._create_unverified_context", return_value=insecure_context
+        with mock.patch(
+            "scripts.download_swarm.FTP_TLS", return_value=client
+        ) as ftp_tls, mock.patch(
+            "scripts.download_swarm.ssl._create_unverified_context",
+            return_value=insecure_context,
         ) as unverified_context:
             result = download_swarm.connect(
-                "test@example.com", "test-password", "example.test", verify_certificate=False
+                "test@example.com",
+                "test-password",
+                "example.test",
+                verify_certificate=False,
             )
 
         self.assertIs(result, client)

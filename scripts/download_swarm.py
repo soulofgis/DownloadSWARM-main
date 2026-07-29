@@ -12,16 +12,19 @@ import os
 import re
 import ssl
 import sys
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from ftplib import FTP_TLS, all_errors
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterator, Literal, Mapping
+from typing import Any, Iterator, Literal, Mapping, Sequence
 
 
 ProductKind = Literal["obs", "pod"]
-DEFAULT_SATELLITES = ("SWA", "SWB", "SWC")
+DEFAULT_SATELLITES = ("SWMA", "SWMB", "SWMC")
+DEFAULT_PRODUCTS: tuple[ProductKind, ...] = ("obs",)
+VALID_PRODUCTS: frozenset[str] = frozenset({"obs", "pod"})
 
 # ---------------------------------------------------------------------------
 # 使用时直接改这个字典，然后运行: python3 scripts/download_swarm.py
@@ -36,7 +39,9 @@ CFG: dict[str, Any] = {
     "output_root": "data/swarm",
     "start": "2025-06-01",  # UTC，含首日
     "end": "2025-06-05",  # UTC，含末日
-    "satellites": ["SWA", "SWB", "SWC"],
+    "satellites": ["SWMA", "SWMB", "SWMC"],
+    # 可选产品：仅观测 ["obs"]、仅 POD ["pod"]、或两者 ["obs", "pod"]
+    "products": ["obs"],
     # 仅在已获授权且 ESA 证书链无法验证时设为 True
     "insecure_skip_verify": False,
 }
@@ -74,7 +79,11 @@ def _read_payload(path: Path, kind: ProductKind) -> bytes:
     if suffix == ".zip":
         wanted_suffix = ".rnx" if kind == "obs" else ".sp3"
         with zipfile.ZipFile(path) as archive:
-            members = [name for name in archive.namelist() if name.lower().endswith(wanted_suffix)]
+            members = [
+                name
+                for name in archive.namelist()
+                if name.lower().endswith(wanted_suffix)
+            ]
             if len(members) != 1:
                 raise ProductFormatError(
                     f"{path} 中应有且仅有一个 {wanted_suffix} 文件，实际为 {len(members)} 个"
@@ -96,12 +105,20 @@ def _read_payload(path: Path, kind: ProductKind) -> bytes:
 
 def _is_rinex_observation(payload: bytes) -> bool:
     header = payload[:200_000].decode("ascii", errors="replace")
-    return "RINEX VERSION / TYPE" in header and "OBSERVATION DATA" in header and "END OF HEADER" in header
+    return (
+        "RINEX VERSION / TYPE" in header
+        and "OBSERVATION DATA" in header
+        and "END OF HEADER" in header
+    )
 
 
 def _is_sp3(payload: bytes) -> bool:
     lines = payload[:200_000].decode("ascii", errors="replace").splitlines()
-    return bool(lines) and lines[0].startswith("#") and any(line.startswith("*") for line in lines)
+    return (
+        bool(lines)
+        and lines[0].startswith("#")
+        and any(line.startswith("*") for line in lines)
+    )
 
 
 def normalise_product(source: Path, target: Path, kind: ProductKind) -> None:
@@ -126,7 +143,7 @@ def daterange(start: date, end: date) -> Iterator[date]:
         current += timedelta(days=1)
 
 
-REMOTE_SATELLITE_DIRECTORY = {"SWA": "Sat_A", "SWB": "Sat_B", "SWC": "Sat_C"}
+REMOTE_SATELLITE_DIRECTORY = {"SWMA": "Sat_A", "SWMB": "Sat_B", "SWMC": "Sat_C"}
 
 
 def _matches_daily_product(name: str, kind: ProductKind, day: date) -> bool:
@@ -146,7 +163,9 @@ def _product_directory(root: str, satellite: str) -> str:
         raise ValueError(f"不支持的 Swarm 卫星: {satellite}") from error
 
 
-def _list_remote_files(ftp: FTP_TLS, directory: str) -> list[tuple[str, dict[str, str]]]:
+def _list_remote_files(
+    ftp: FTP_TLS, directory: str
+) -> list[tuple[str, dict[str, str]]]:
     """列出一个官方卫星产品目录，供多天筛选复用。"""
     try:
         return list(ftp.mlsd(directory))
@@ -155,7 +174,10 @@ def _list_remote_files(ftp: FTP_TLS, directory: str) -> list[tuple[str, dict[str
 
 
 def _daily_remote_file(
-    entries: list[tuple[str, dict[str, str]]], directory: str, kind: ProductKind, day: date
+    entries: list[tuple[str, dict[str, str]]],
+    directory: str,
+    kind: ProductKind,
+    day: date,
 ) -> str:
     """从已缓存的官方目录清单选择唯一覆盖指定日的产品文件。"""
     candidates = [
@@ -176,14 +198,32 @@ def discover_products(
     satellites: tuple[str, ...],
     start: date,
     end: date,
+    products: Sequence[ProductKind] = DEFAULT_PRODUCTS,
 ) -> list[RemoteProduct]:
-    """从 ESA 官方 RINEX 与 POD 目录定位每星每天的唯一文件。"""
+    """
+    从 ESA 官方目录定位每星每天的唯一产品文件。
+
+    参数:
+        ftp: 已登录的 FTPS 客户端。
+        observation_root: GNSS 观测产品根目录。
+        pod_root: POD 产品根目录。
+        satellites: 本地卫星代号，如 ("SWMA", "SWMB")。
+        start / end: UTC 日期范围（含首尾）。
+        products: 要检索的产品类型序列，仅 "obs" 和/或 "pod"。
+
+    返回:
+        待下载产品列表。
+    """
+    kind_roots: dict[ProductKind, str] = {"obs": observation_root, "pod": pod_root}
     found: list[RemoteProduct] = []
     directory_cache: dict[str, list[tuple[str, dict[str, str]]]] = {}
     for satellite in satellites:
-        for kind, root in (("obs", observation_root), ("pod", pod_root)):
+        for kind in products:
+            root = kind_roots[kind]
             directory = _product_directory(root, satellite)
-            entries = directory_cache.setdefault(directory, _list_remote_files(ftp, directory))
+            entries = directory_cache.setdefault(
+                directory, _list_remote_files(ftp, directory)
+            )
             for day in daterange(start, end):
                 remote_path = _daily_remote_file(entries, directory, kind, day)
                 found.append(RemoteProduct(remote_path, satellite, day, kind))
@@ -203,7 +243,11 @@ def connect(
     username: str, password: str, host: str, verify_certificate: bool = True
 ) -> FTP_TLS:
     """建立 ESA 要求的显式 TLS、被动模式 FTP 会话。"""
-    context = ssl.create_default_context() if verify_certificate else ssl._create_unverified_context()
+    context = (
+        ssl.create_default_context()
+        if verify_certificate
+        else ssl._create_unverified_context()
+    )
     client = FTP_TLS(context=context)
     client.connect(host)
     client.login(username, password)
@@ -220,7 +264,9 @@ def _parse_cfg_date(value: date | datetime | str, key: str) -> date:
         return value
     if isinstance(value, str):
         return date.fromisoformat(value)
-    raise TypeError(f"cfg['{key}'] 应为 YYYY-MM-DD 字符串或 date，实际为 {type(value).__name__}")
+    raise TypeError(
+        f"cfg['{key}'] 应为 YYYY-MM-DD 字符串或 date，实际为 {type(value).__name__}"
+    )
 
 
 def resolve_cfg(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -234,14 +280,33 @@ def resolve_cfg(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
         解析后的配置字典，含 date / Path / tuple 等运行时类型。
     """
     resolved = copy.deepcopy(CFG if cfg is None else {**CFG, **dict(cfg)})
-    username = str(resolved.get("username") or os.environ.get("SWARM_FTP_USERNAME") or "").strip()
-    password = str(resolved.get("password") or os.environ.get("SWARM_FTP_PASSWORD") or "")
-    satellites = tuple(str(name).upper() for name in resolved.get("satellites", DEFAULT_SATELLITES))
+    username = str(
+        resolved.get("username") or os.environ.get("SWARM_FTP_USERNAME") or ""
+    ).strip()
+    password = str(
+        resolved.get("password") or os.environ.get("SWARM_FTP_PASSWORD") or ""
+    )
+    satellites = tuple(
+        str(name).upper() for name in resolved.get("satellites", DEFAULT_SATELLITES)
+    )
     if not satellites:
         raise ValueError("cfg['satellites'] 不能为空")
     for name in satellites:
         if name not in DEFAULT_SATELLITES:
             raise ValueError(f"不支持的 Swarm 卫星: {name}")
+
+    products = tuple(
+        str(kind).lower() for kind in resolved.get("products", DEFAULT_PRODUCTS)
+    )
+    if not products:
+        raise ValueError(
+            "cfg['products'] 不能为空；请设为 ['obs']、['pod'] 或 ['obs', 'pod']"
+        )
+    for kind in products:
+        if kind not in VALID_PRODUCTS:
+            raise ValueError(f"不支持的产品类型: {kind}；仅支持 obs / pod")
+    # 去重并保持 cfg 中的声明顺序
+    products = tuple(dict.fromkeys(products))  # type: ignore[assignment]
 
     start = _parse_cfg_date(resolved["start"], "start")
     end = _parse_cfg_date(resolved["end"], "end")
@@ -258,6 +323,7 @@ def resolve_cfg(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
         "start": start,
         "end": end,
         "satellites": satellites,
+        "products": products,
         "insecure_skip_verify": bool(resolved.get("insecure_skip_verify", False)),
     }
 
@@ -300,17 +366,11 @@ def main(cfg: Mapping[str, Any] | None = None) -> int:
             options["satellites"],
             options["start"],
             options["end"],
+            options["products"],
         )
         output_root: Path = options["output_root"]
         for product in products:
             doy = product.day.timetuple().tm_yday
-            raw_path = (
-                output_root
-                / "raw"
-                / product.satellite
-                / product.day.isoformat()
-                / PurePosixPath(product.remote_path).name
-            )
             output_dir = output_root / ("obs" if product.kind == "obs" else "pod")
             target = output_dir / output_filename(
                 product.kind, product.satellite, doy, product.day.year
@@ -322,9 +382,12 @@ def main(cfg: Mapping[str, Any] | None = None) -> int:
                     continue
                 except ProductFormatError:
                     target.unlink()
-            print(f"下载 {product.remote_path} -> {raw_path}")
-            download_file(ftp, product.remote_path, raw_path)
-            normalise_product(raw_path, target, product.kind)
+            # 下载到临时目录，标准化后自动删除原始压缩包
+            with tempfile.TemporaryDirectory(prefix="swarm_dl_") as tmp_dir:
+                raw_path = Path(tmp_dir) / PurePosixPath(product.remote_path).name
+                print(f"下载 {product.remote_path}")
+                download_file(ftp, product.remote_path, raw_path)
+                normalise_product(raw_path, target, product.kind)
             print(f"生成 {target}")
     except all_errors + (OSError, ProductFormatError, RuntimeError) as error:
         print(f"失败: {error}", file=sys.stderr)
