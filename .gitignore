@@ -1,0 +1,20 @@
+# 下载数据与缓存（保留 data/swarm/{obs,pod,raw} 目录）
+data/swarm/obs/*
+!data/swarm/obs/.gitkeep
+data/swarm/pod/*
+!data/swarm/pod/.gitkeep
+data/swarm/raw/**
+!data/swarm/raw/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/
+*.swp
