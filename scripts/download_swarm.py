@@ -36,6 +36,9 @@ CFG: dict[str, Any] = {
     "host": "swarm-diss.eo.esa.int",
     "observation_root": "Level1b/Latest_baselines/GPSx_RO",
     "pod_root": "Level2daily/Latest_baselines/POD/RD",
+    # 输出目录：None 时分别落到 output_root/obs 与 output_root/pod
+    "obs_dirname": None,
+    "sp3_dirname": None,
     "output_root": "data/swarm",
     "start": "2025-06-01",  # UTC，含首日
     "end": "2025-06-05",  # UTC，含末日
@@ -70,6 +73,49 @@ def output_filename(kind: ProductKind, satellite: str, doy: int, year: int) -> s
         return f"{satellite.lower()}{doy:03d}0.{year % 100:02d}o"
     if kind == "pod":
         return f"{satellite}_{year}{doy:03d}_POD.sp3"
+    raise ValueError(f"不支持的产品类型: {kind}")
+
+
+def _optional_dirname(value: Any) -> Path | None:
+    """
+    将可选目录配置规范为 Path；None / 空字符串表示使用默认目录。
+
+    参数:
+        value: cfg 中的目录字段，可为 None、str 或 Path。
+
+    返回:
+        有效 Path，或 None（表示未指定）。
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() == "none":
+        return None
+    return Path(text)
+
+
+def resolve_output_dir(
+    kind: ProductKind,
+    output_root: Path,
+    obs_dirname: Path | None,
+    sp3_dirname: Path | None,
+) -> Path:
+    """
+    解析观测或 POD 的最终输出目录。
+
+    参数:
+        kind: 产品类型 "obs" 或 "pod"。
+        output_root: 默认输出根目录。
+        obs_dirname: 观测自定义目录；为 None 时使用 output_root/obs。
+        sp3_dirname: POD/SP3 自定义目录；为 None 时使用 output_root/pod。
+
+    返回:
+        目标输出目录 Path。
+    """
+    if kind == "obs":
+        return obs_dirname if obs_dirname is not None else output_root / "obs"
+    if kind == "pod":
+        return sp3_dirname if sp3_dirname is not None else output_root / "pod"
     raise ValueError(f"不支持的产品类型: {kind}")
 
 
@@ -320,6 +366,8 @@ def resolve_cfg(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
         "observation_root": str(resolved["observation_root"]),
         "pod_root": str(resolved["pod_root"]),
         "output_root": Path(resolved["output_root"]),
+        "obs_dirname": _optional_dirname(resolved.get("obs_dirname")),
+        "sp3_dirname": _optional_dirname(resolved.get("sp3_dirname")),
         "start": start,
         "end": end,
         "satellites": satellites,
@@ -371,7 +419,12 @@ def main(cfg: Mapping[str, Any] | None = None) -> int:
         output_root: Path = options["output_root"]
         for product in products:
             doy = product.day.timetuple().tm_yday
-            output_dir = output_root / ("obs" if product.kind == "obs" else "pod")
+            output_dir = resolve_output_dir(
+                product.kind,
+                output_root,
+                options["obs_dirname"],
+                options["sp3_dirname"],
+            )
             target = output_dir / output_filename(
                 product.kind, product.satellite, doy, product.day.year
             )
