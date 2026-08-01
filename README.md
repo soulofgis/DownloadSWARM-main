@@ -5,6 +5,7 @@ GNSS / LEO 数据下载工具集。统一用各脚本顶部的 `CFG` 字典配�
 | 模块 | 脚本 | 数据源 | 输出 |
 |------|------|--------|------|
 | LEO Swarm | `download_leo/download_swarm.py` | ESA Swarm FTPS | `data/swarm/` |
+| LEO GRACE-FO | `download_leo/download_gracefo.py` | GFZ ISDC HTTPS | `data/gracefo/` |
 | 精密星历 | `download_eph/download_precise.py` | 武大 IGS 镜像 FTP | `data/eph/{中心}/` |
 | 广播星历 | `download_eph/download_broadcast.py` | 武大 IGS 镜像 FTP | `data/eph/broadcast/` |
 
@@ -12,7 +13,7 @@ GNSS / LEO 数据下载工具集。统一用各脚本顶部的 `CFG` 字典配�
 
 - Python 3.9+（仅标准库）
 - Swarm：需 [ESA EO Sign-in](https://eo-sso-idp.eo.esa.int/) 账号，并已开通 Swarm 访问权限
-- 精密 / 广播星历：匿名 FTP，无需账号
+- GRACE-FO / 精密 / 广播星历：公开下载，无需账号
 
 日期一律使用 `YYYY-MM-DD`（月、日须两位，如 `2025-06-01`，不能写成 `2025-6-1`）。
 
@@ -20,17 +21,23 @@ GNSS / LEO 数据下载工具集。统一用各脚本顶部的 `CFG` 字典配�
 
 ```text
 download_leo/download_swarm.py      # Swarm 观测 / POD
+download_leo/download_gracefo.py    # GRACE-FO 观测 / POD / 姿态
 download_eph/download_precise.py    # WUM / WMC / CODE 精密产品
 download_eph/download_broadcast.py  # BRDM 多系统广播星历
+tools/GNV2SP3.py                    # GNV1B -> SP3-d
 doc/                                # 说明文档
 data/
 ├── swarm/
-│   ├── obs/                        # RINEX 观测
-│   └── pod/                        # POD SP3
+│   ├── obs/
+│   └── pod/
+├── gracefo/
+│   ├── obs/                        # GPS1B RINEX
+│   ├── pod/                        # GNV1B 转 SP3-d
+│   └── att/                        # SCA1B 姿态
 └── eph/
-    ├── download_eph.log            # 精密产品缺失与下载日志
+    ├── download_eph.log
     ├── WUM|WMC|CODE/{时效}/{YYYYDOY}/
-    └── broadcast/{年}/{月}/        # 广播星历
+    └── broadcast/{年}/{月}/
 tests/
 ```
 
@@ -97,7 +104,47 @@ data/swarm/
 
 ---
 
-## 2. 精密星历产品（WUM / WMC / CODE）
+## 2. GRACE-FO 观测 / 参考轨道 / 姿态
+
+编辑 `download_leo/download_gracefo.py` 顶部 `CFG`：
+
+```python
+CFG = {
+    "base_url": "https://isdc-data.gfz.de/grace-fo/Level-1B/JPL/INSTRUMENT/RL04",
+    "release": "RL04",
+    "archive_tag": "ascii.noLRI",  # 或 ascii.LRI / ascii.ACX2
+    "output_root": "data/gracefo",
+    "start": "2025-05-10",
+    "end": "2025-05-10",
+    "satellites": ["GRCC", "GRCD"],
+    "products": ["obs", "pod", "att"],  # GPS1B / GNV1B→SP3 / SCA1B
+    "sp3_interval": 5,
+    "sp3_sat_ids": {"GRCC": "333", "GRCD": "334"},
+}
+```
+
+```bash
+python download_leo/download_gracefo.py
+```
+
+输出：
+
+```text
+data/gracefo/
+├── obs/grcc1300.25o              # GPS1B RINEX
+├── pod/GRCC_2025130_POD.sp3      # GNV1B 转 SP3-d（卫星号 333）
+└── att/GRCC_2025130_SCA.txt      # SCA1B 姿态
+```
+
+卫星简称：`GRCC`（号 333）、`GRCD`（号 334）。
+
+- 按日下载 `gracefo_1B_YYYY-MM-DD_RL04.ascii.noLRI.tgz`，只提取所需成员，**不保留 tgz**。
+- `pod` 经 `tools/GNV2SP3.py` 转为 **SP3-d**（`#dV`，时间系统 GPS）。
+- 说明见 `doc/下载Gracefo数据.md`。
+
+---
+
+## 3. 精密星历产品（WUM / WMC / CODE）
 
 编辑 `download_eph/download_precise.py` 顶部 `CFG`：
 
@@ -144,7 +191,7 @@ data/eph/
 
 ---
 
-## 3. 广播星历（BRDM）
+## 4. 广播星历（BRDM）
 
 编辑 `download_eph/download_broadcast.py` 顶部 `CFG`：
 
