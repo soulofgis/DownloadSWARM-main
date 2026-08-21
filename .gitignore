@@ -9,6 +9,12 @@ data/gracefo/pod/*
 !data/gracefo/pod/.gitkeep
 data/gracefo/att/*
 !data/gracefo/att/.gitkeep
+data/station_obs/**
+!data/station_obs/.gitkeep
+!data/station_obs/**/.gitkeep
+data/station_snx/**
+!data/station_snx/.gitkeep
+!data/station_snx/**/.gitkeep
 data/eph/**
 !data/eph/.gitkeep
 !data/eph/**/.gitkeep

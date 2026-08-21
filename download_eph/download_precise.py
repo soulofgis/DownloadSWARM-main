@@ -27,10 +27,10 @@ CFG: dict[str, Any] = {
     # 输出：data/eph/{中心}/{时效}/{YYYYDOY}/
     "output_root": "data/eph",
     "log_path": "data/eph/download_eph.log",
-    "start": "2025-06-24",  # UTC，含首日；须 YYYY-MM-DD
-    "end": "2025-06-25",  # UTC，含末日
+    "start": "2025-08-23",  # UTC，含首日；须 YYYY-MM-DD
+    "end": "2025-08-29",  # UTC，含末日
     # 分析中心：WUM（无 FIN）/ WMC（仅 FIN、RAP）/ CODE，可多选
-    "centers": ["WUM", "WMC", "CODE"],
+    "centers": ["WUM"],
     # 产品时效；WUM 勿用 FIN，WMC 仅 FIN/RAP
     "sol_type": "RAP",
     # 内容类型：ALL 或 ["osb","clk","sp3","erp","att"] 子集

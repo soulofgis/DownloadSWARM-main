@@ -6,12 +6,16 @@ GNSS / LEO 数据下载工具集。统一用各脚本顶部的 `CFG` 字典配�
 |------|------|--------|------|
 | LEO Swarm | `download_leo/download_swarm.py` | ESA Swarm FTPS | `data/swarm/` |
 | LEO GRACE-FO | `download_leo/download_gracefo.py` | GFZ ISDC HTTPS | `data/gracefo/` |
+| 测站观测 | `download_Station/download_StationObs.py` | 武大 IGS 镜像 FTP | `data/station_obs/` |
+| 测站 SINEX | `download_Station/download_StationSNX.py` | 武大 IGS 镜像 FTP | `data/station_snx/` |
 | 精密星历 | `download_eph/download_precise.py` | 武大 IGS 镜像 FTP | `data/eph/{中心}/` |
 | 广播星历 | `download_eph/download_broadcast.py` | 武大 IGS 镜像 FTP | `data/eph/broadcast/` |
 
 ## 依赖
 
-- Python 3.9+（仅标准库）
+- Python 3.9+（核心为标准库）
+- 测站观测若遇 `.21d.gz` / `.crx.gz`：需 `pip install hatanaka`（或系统 `crx2rnx`）
+- 测站 SINEX（`.snx.Z`）：需 `pip install unlzw3`
 - Swarm：需 [ESA EO Sign-in](https://eo-sso-idp.eo.esa.int/) 账号，并已开通 Swarm 访问权限
 - GRACE-FO / 精密 / 广播星历：公开下载，无需账号
 
@@ -22,6 +26,8 @@ GNSS / LEO 数据下载工具集。统一用各脚本顶部的 `CFG` 字典配�
 ```text
 download_leo/download_swarm.py      # Swarm 观测 / POD
 download_leo/download_gracefo.py    # GRACE-FO 观测 / POD / 姿态
+download_Station/download_StationObs.py  # IGS 测站日观测
+download_Station/download_StationSNX.py  # IGS 周解 SINEX 站坐标
 download_eph/download_precise.py    # WUM / WMC / CODE 精密产品
 download_eph/download_broadcast.py  # BRDM 多系统广播星历
 tools/GNV2SP3.py                    # GNV1B -> SP3-d
@@ -34,6 +40,8 @@ data/
 │   ├── obs/                        # GPS1B RINEX
 │   ├── pod/                        # GNV1B 转 SP3-d
 │   └── att/                        # SCA1B 姿态
+├── station_obs/{年}/{DOY}/         # 测站短名 .yyo
+├── station_snx/{GPS周}/            # igs21P{week}.snx
 └── eph/
     ├── download_eph.log
     ├── WUM|WMC|CODE/{时效}/{YYYYDOY}/
@@ -144,7 +152,65 @@ data/gracefo/
 
 ---
 
-## 3. 精密星历产品（WUM / WMC / CODE）
+## 3. 测站日观测（IGS daily）
+
+编辑 `download_Station/download_StationObs.py` 顶部 `CFG`（默认 2021 DOY 210–212、88 站）：
+
+```python
+CFG = {
+    "host": "igs.gnsswhu.cn",
+    "ftp_base": "pub/gps/data/daily",
+    "output_root": "data/station_obs",
+    "log_path": "data/station_obs/download_station_obs.log",
+    "start": "2021-07-29",  # DOY 210
+    "end": "2021-07-31",    # DOY 212
+    "stations": ["hers", "nklg", "..."],  # 4 字符站名
+}
+```
+
+```bash
+pip install hatanaka   # .21d.gz / .crx.gz 需要
+python download_Station/download_StationObs.py
+```
+
+远端目录：`{ftp_base}/{年}/{DOY}/{yy}o` 与 `{yy}d`。优先 `.yyo.gz`，否则 `.yyd.gz` / 长名 `.crx.gz`；解压后统一为短名，**不保留压缩包**。
+
+```text
+data/station_obs/2021/210/hers2100.21o
+```
+
+---
+
+## 4. 测站 SINEX 周解坐标
+
+编辑 `download_Station/download_StationSNX.py` 顶部 `CFG`：
+
+```python
+CFG = {
+    "host": "igs.gnsswhu.cn",
+    "products_root": "pub/gps/products",
+    "output_root": "data/station_snx",
+    "gps_weeks": [2168, 2169],
+    "filename_template": "igs21P{week}.snx",
+    # 或: "files": ["igs21P2168.snx", "igs21P2169.snx"],
+}
+```
+
+```bash
+pip install unlzw3   # .snx.Z 需要
+python download_Station/download_StationSNX.py
+```
+
+远端：`pub/gps/products/{week}/igs21P{week}.snx.Z`，解压为 `.snx`，不保留 `.Z`。
+
+```text
+data/station_snx/2168/igs21P2168.snx
+data/station_snx/2169/igs21P2169.snx
+```
+
+---
+
+## 5. 精密星历产品（WUM / WMC / CODE）
 
 编辑 `download_eph/download_precise.py` 顶部 `CFG`：
 
@@ -191,7 +257,7 @@ data/eph/
 
 ---
 
-## 4. 广播星历（BRDM）
+## 6. 广播星历（BRDM）
 
 编辑 `download_eph/download_broadcast.py` 顶部 `CFG`：
 

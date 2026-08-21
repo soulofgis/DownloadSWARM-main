@@ -19,8 +19,8 @@ CFG: dict[str, Any] = {
     "ftp_base": "pub/gps/data/daily",
     # 输出：data/eph/broadcast/{年}/{月}/
     "output_root": "data/eph/broadcast",
-    "start": "2025-06-01",  # UTC，含首日；须 YYYY-MM-DD
-    "end": "2025-06-04",  # UTC，含末日
+    "start": "2021-07-29",  # UTC，含首日；须 YYYY-MM-DD
+    "end": "2021-07-31",  # UTC，含末日
     # 远端文件名模板；{yyyyddd} 为年+年积日
     "filename_template": "BRDM00DLR_S_{yyyyddd}0000_01D_MN.rnx.gz",
 }
