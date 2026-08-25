@@ -39,13 +39,13 @@ CFG: dict[str, Any] = {
     # 档案后缀：ascii.noLRI（文档默认）/ ascii.LRI / ascii.ACX2
     "archive_tag": "ascii.noLRI",
     "output_root": "data/gracefo",
-    "start": "2025-05-15",  # UTC，含首日；须 YYYY-MM-DD
-    "end": "2025-05-19",  # UTC，含末日
+    "start": "2025-05-01",  # UTC，含首日；须 YYYY-MM-DD
+    "end": "2025-05-14",  # UTC，含末日
     "satellites": ["GRCC", "GRCD"],
     # obs=GPS1B, pod=GNV1B->SP3, att=SCA1B
     "products": ["obs", "pod"],
     # GNV 下采样间隔（秒）；None 表示 1 Hz 全量
-    "sp3_interval": 5,
+    "sp3_interval": None,
     # SP3 卫星号：GRCC=333，GRCD=334
     "sp3_sat_ids": {"GRCC": "333", "GRCD": "334"},
 }

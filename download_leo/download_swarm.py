@@ -41,7 +41,7 @@ CFG: dict[str, Any] = {
     "end": "2025-06-01",  # UTC，含末日
     "satellites": ["SWMA", "SWMB", "SWMC"],
     # 可选产品：仅观测 ["obs"]、仅 POD ["pod"]、或两者 ["obs", "pod"]
-    "products": ["pod"],
+    "products": ["obs", "pod"],
     # 仅在已获授权且 ESA 证书链无法验证时设为 True
     "insecure_skip_verify": True,
 }
