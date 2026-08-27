@@ -149,6 +149,62 @@ class ProductDiscoveryTest(unittest.TestCase):
             )
         )
 
+    def test_pod_picks_highest_file_version_when_duplicates_exist(self) -> None:
+        class FakeFTP:
+            def mlsd(self, directory: str):
+                return [
+                    (
+                        "SW_OPER_SP3ACOM_2__20250122T235942_20250123T235942_0201.ZIP",
+                        {"type": "file"},
+                    ),
+                    (
+                        "SW_OPER_SP3ACOM_2__20250122T235942_20250123T235942_0202.ZIP",
+                        {"type": "file"},
+                    ),
+                ]
+
+        products = discover_products(
+            FakeFTP(),
+            "Level1b/Latest_baselines/GPSx_RO",
+            "Level2daily/Latest_baselines/POD/RD",
+            ("SWMA",),
+            date(2025, 1, 23),
+            date(2025, 1, 23),
+            ("pod",),
+        )
+        self.assertEqual(len(products), 1)
+        self.assertTrue(
+            products[0].remote_path.endswith(
+                "SP3ACOM_2__20250122T235942_20250123T235942_0202.ZIP"
+            )
+        )
+
+    def test_skips_missing_days_instead_of_aborting(self) -> None:
+        class FakeFTP:
+            def mlsd(self, directory: str):
+                return [
+                    (
+                        "SW_OPER_GPSA_RO_1B_20250601T000000_20250601T235959_0601.ZIP",
+                        {"type": "file"},
+                    )
+                ]
+
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            products = discover_products(
+                FakeFTP(),
+                "Level1b/Latest_baselines/GPSx_RO",
+                "Level2daily/Latest_baselines/POD/RD",
+                ("SWMA",),
+                date(2025, 6, 1),
+                date(2025, 6, 2),
+                ("obs",),
+            )
+        self.assertEqual(len(products), 1)
+        self.assertEqual(products[0].day, date(2025, 6, 1))
+        self.assertIn("跳过缺失", stderr.getvalue())
+        self.assertIn("2025-06-02", stderr.getvalue())
+
 
 class ProductDiscoveryCachingTest(unittest.TestCase):
     def test_lists_each_satellite_product_directory_once_for_multiple_days(self) -> None:
@@ -257,8 +313,8 @@ class TLSConfigurationTest(unittest.TestCase):
 
         self.assertIs(result, client)
         unverified_context.assert_called_once_with()
-        ftp_tls.assert_called_once_with(context=insecure_context)
-        client.connect.assert_called_once_with("example.test")
+        ftp_tls.assert_called_once_with(context=insecure_context, timeout=120.0)
+        client.connect.assert_called_once_with("example.test", timeout=120.0)
         client.login.assert_called_once_with("test@example.com", "test-password")
         client.prot_p.assert_called_once_with()
         client.set_pasv.assert_called_once_with(True)
@@ -280,6 +336,41 @@ class MainErrorHandlingTest(unittest.TestCase):
 
         self.assertEqual(result, 1)
         self.assertIn("untrusted issuer", stderr.getvalue())
+
+    def test_empty_eof_error_message_is_still_reported(self) -> None:
+        self.assertEqual(download_swarm._format_error(EOFError()), "EOFError")
+
+    def test_download_retries_after_dead_control_connection(self) -> None:
+        live = mock.Mock()
+        dead = mock.Mock()
+        dead.voidcmd.side_effect = EOFError()
+        live.voidcmd.return_value = "200 OK"
+        live.retrbinary.side_effect = lambda cmd, callback: callback(b"#cP\n*\n")
+
+        target = Path(tempfile.mkdtemp()) / "SWMA_2025166_POD.sp3"
+        with mock.patch(
+            "download_leo.download_swarm.connect", return_value=live
+        ), mock.patch(
+            "download_leo.download_swarm.normalise_product"
+        ) as normalise, mock.patch(
+            "download_leo.download_swarm.time.sleep"
+        ):
+            normalise.return_value = None
+            result = download_swarm._download_product_with_retry(
+                dead,
+                username="u",
+                password="p",
+                host="h",
+                verify_certificate=False,
+                timeout=30.0,
+                retries=3,
+                remote_path="Level2daily/x.ZIP",
+                target=target,
+                kind="pod",
+            )
+
+        self.assertIs(result, live)
+        live.retrbinary.assert_called_once()
 
 
 if __name__ == "__main__":

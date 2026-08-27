@@ -13,10 +13,11 @@ import re
 import ssl
 import sys
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from ftplib import FTP_TLS, all_errors
+from ftplib import FTP_TLS, Error as FtpError, all_errors, error_perm
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator, Literal, Mapping, Sequence
 
@@ -25,6 +26,8 @@ ProductKind = Literal["obs", "pod"]
 DEFAULT_SATELLITES = ("SWMA", "SWMB", "SWMC")
 DEFAULT_PRODUCTS: tuple[ProductKind, ...] = ("obs",)
 VALID_PRODUCTS: frozenset[str] = frozenset({"obs", "pod"})
+DEFAULT_FTP_TIMEOUT_S = 120.0
+DEFAULT_DOWNLOAD_RETRIES = 5
 
 # ---------------------------------------------------------------------------
 # 使用时直接改这个字典，然后运行: python download_leo/download_swarm.py
@@ -37,13 +40,16 @@ CFG: dict[str, Any] = {
     "observation_root": "Level1b/Latest_baselines/GPSx_RO",
     "pod_root": "Level2daily/Latest_baselines/POD/RD",
     "output_root": "data/swarm",
-    "start": "2025-05-20",  # UTC，含首日）个位数也需要填到两位数：05-20，不是5-20
-    "end": "2025-06-01",  # UTC，含末日
+    "start": "2026-01-01",  # UTC，含首日）个位数也需要填到两位数：05-20，不是5-20
+    "end": "2026-08-26",  # UTC，含末日
     "satellites": ["SWMA", "SWMB", "SWMC"],
     # 可选产品：仅观测 ["obs"]、仅 POD ["pod"]、或两者 ["obs", "pod"]
     "products": ["obs", "pod"],
     # 仅在已获授权且 ESA 证书链无法验证时设为 True
     "insecure_skip_verify": True,
+    # 长批次下载时控制连接易被服务器断开；超时与重试可调
+    "ftp_timeout_s": DEFAULT_FTP_TIMEOUT_S,
+    "download_retries": DEFAULT_DOWNLOAD_RETRIES,
 }
 
 
@@ -156,6 +162,26 @@ def _matches_daily_product(name: str, kind: ProductKind, day: date) -> bool:
     return start_day == expected if kind == "obs" else end_day == expected
 
 
+def _swarm_file_version(name: str) -> int:
+    """
+    解析 Swarm 文件名末尾 File_Version。
+
+    对应 ESA 约定：末尾四位中前两位为 Product Baseline，后两位为 File Counter；
+    数值越大表示越新。解析失败时返回 -1。
+    """
+    match = re.search(r"_(\d{4})(?:\.[A-Za-z0-9]+)?$", PurePosixPath(name).name)
+    if match is None:
+        return -1
+    return int(match.group(1))
+
+
+def _candidate_rank(name: str) -> tuple[int, int, str]:
+    """同日多文件排序键：优先更高 File_Version，其次优先可下载压缩包。"""
+    suffix = PurePosixPath(name).suffix.lower()
+    archive_priority = 1 if suffix in {".zip", ".gz", ".bz2", ".xz", ".lzma"} else 0
+    return (_swarm_file_version(name), archive_priority, name)
+
+
 def _product_directory(root: str, satellite: str) -> str:
     try:
         return str(PurePosixPath(root) / REMOTE_SATELLITE_DIRECTORY[satellite])
@@ -178,17 +204,23 @@ def _daily_remote_file(
     directory: str,
     kind: ProductKind,
     day: date,
-) -> str:
-    """从已缓存的官方目录清单选择唯一覆盖指定日的产品文件。"""
+) -> str | None:
+    """
+    从已缓存的官方目录清单选择覆盖指定日的产品文件。
+
+    同日若存在多个 File_Version（如 _0201 与 _0202），取版本号最大者。
+    当日无匹配文件时返回 None（近实时延迟或断档属常见情况）。
+    """
     candidates = [
         name
         for name, facts in entries
         if facts.get("type") == "file" and _matches_daily_product(name, kind, day)
     ]
-    if len(candidates) != 1:
-        status = "缺失" if not candidates else f"找到 {len(candidates)} 个"
-        raise RuntimeError(f"{directory} {day.isoformat()} {kind}: {status}")
-    return str(PurePosixPath(directory) / candidates[0])
+    if not candidates:
+        return None
+    # Latest_baselines 偶发保留同日多计数版本，按 File_Version 取最新
+    chosen = max(candidates, key=_candidate_rank)
+    return str(PurePosixPath(directory) / chosen)
 
 
 def discover_products(
@@ -201,7 +233,7 @@ def discover_products(
     products: Sequence[ProductKind] = DEFAULT_PRODUCTS,
 ) -> list[RemoteProduct]:
     """
-    从 ESA 官方目录定位每星每天的唯一产品文件。
+    从 ESA 官方目录定位每星每天的产品文件（同日多版本时取最新 File_Version）。
 
     参数:
         ftp: 已登录的 FTPS 客户端。
@@ -212,7 +244,7 @@ def discover_products(
         products: 要检索的产品类型序列，仅 "obs" 和/或 "pod"。
 
     返回:
-        待下载产品列表。
+        待下载产品列表；远端尚未发布的日期会跳过并打印警告。
     """
     kind_roots: dict[ProductKind, str] = {"obs": observation_root, "pod": pod_root}
     found: list[RemoteProduct] = []
@@ -226,6 +258,12 @@ def discover_products(
             )
             for day in daterange(start, end):
                 remote_path = _daily_remote_file(entries, directory, kind, day)
+                if remote_path is None:
+                    print(
+                        f"跳过缺失: {directory} {day.isoformat()} {kind}",
+                        file=sys.stderr,
+                    )
+                    continue
                 found.append(RemoteProduct(remote_path, satellite, day, kind))
     return found
 
@@ -234,13 +272,22 @@ def download_file(ftp: FTP_TLS, remote_path: str, local_path: Path) -> None:
     """二进制下载一个文件并以临时文件避免不完整结果被误用。"""
     local_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = local_path.with_name(f".{local_path.name}.part")
-    with temporary.open("wb") as handle:
-        ftp.retrbinary(f"RETR {remote_path}", handle.write)
-    temporary.replace(local_path)
+    try:
+        with temporary.open("wb") as handle:
+            ftp.retrbinary(f"RETR {remote_path}", handle.write)
+        temporary.replace(local_path)
+    except Exception:
+        if temporary.exists():
+            temporary.unlink(missing_ok=True)
+        raise
 
 
 def connect(
-    username: str, password: str, host: str, verify_certificate: bool = True
+    username: str,
+    password: str,
+    host: str,
+    verify_certificate: bool = True,
+    timeout: float = DEFAULT_FTP_TIMEOUT_S,
 ) -> FTP_TLS:
     """建立 ESA 要求的显式 TLS、被动模式 FTP 会话。"""
     context = (
@@ -248,12 +295,115 @@ def connect(
         if verify_certificate
         else ssl._create_unverified_context()
     )
-    client = FTP_TLS(context=context)
-    client.connect(host)
+    client = FTP_TLS(context=context, timeout=timeout)
+    client.connect(host, timeout=timeout)
     client.login(username, password)
     client.prot_p()
     client.set_pasv(True)
     return client
+
+
+def _format_error(error: BaseException) -> str:
+    """格式化异常，避免 EOFError 等空消息导致日志只剩「失败:」。"""
+    text = str(error).strip()
+    name = type(error).__name__
+    return f"{name}: {text}" if text else name
+
+
+def _is_transient_transfer_error(error: BaseException) -> bool:
+    """判断是否为可重连重试的瞬时网络/会话错误。"""
+    if isinstance(error, error_perm):
+        return False
+    if isinstance(
+        error,
+        (
+            EOFError,
+            TimeoutError,
+            ConnectionError,
+            BrokenPipeError,
+            ssl.SSLError,
+            zipfile.BadZipFile,
+        ),
+    ):
+        return True
+    if isinstance(error, OSError):
+        return True
+    # ftplib 在控制连接断开时常抛出空消息的 Error
+    if isinstance(error, FtpError) and not str(error).strip():
+        return True
+    return False
+
+
+def _close_ftp_quietly(ftp: FTP_TLS | None) -> None:
+    """尽量关闭 FTP，忽略断开时的二次异常。"""
+    if ftp is None:
+        return
+    try:
+        ftp.quit()
+    except Exception:
+        try:
+            ftp.close()
+        except Exception:
+            pass
+
+
+def _download_product_with_retry(
+    ftp: FTP_TLS,
+    *,
+    username: str,
+    password: str,
+    host: str,
+    verify_certificate: bool,
+    timeout: float,
+    retries: int,
+    remote_path: str,
+    target: Path,
+    kind: ProductKind,
+) -> FTP_TLS:
+    """
+    下载并标准化单个产品；会话断开时重连重试。
+
+    返回:
+        当前可用的 FTP_TLS（可能已换新连接）。
+    """
+    last_error: BaseException | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            # 长批次中定期探活，尽早发现已死的控制连接
+            try:
+                ftp.voidcmd("NOOP")
+            except all_errors + (OSError, EOFError):
+                raise EOFError("FTP 控制连接已断开")
+            with tempfile.TemporaryDirectory(prefix="swarm_dl_") as tmp_dir:
+                raw_path = Path(tmp_dir) / PurePosixPath(remote_path).name
+                print(f"下载 {remote_path}")
+                download_file(ftp, remote_path, raw_path)
+                normalise_product(raw_path, target, kind)
+            return ftp
+        except ProductFormatError:
+            raise
+        except all_errors + (OSError, zipfile.BadZipFile) as error:
+            last_error = error
+            if not _is_transient_transfer_error(error) or attempt >= retries:
+                break
+            print(
+                f"警告：传输中断（{_format_error(error)}），"
+                f"第 {attempt}/{retries} 次后重连重试…",
+                file=sys.stderr,
+            )
+            _close_ftp_quietly(ftp)
+            time.sleep(min(2 * attempt, 10))
+            ftp = connect(
+                username,
+                password,
+                host,
+                verify_certificate=verify_certificate,
+                timeout=timeout,
+            )
+    assert last_error is not None
+    raise RuntimeError(
+        f"{remote_path} 多次重试仍失败（{_format_error(last_error)}）"
+    ) from last_error
 
 
 def _parse_cfg_date(value: date | datetime | str, key: str) -> date:
@@ -325,6 +475,12 @@ def resolve_cfg(cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
         "satellites": satellites,
         "products": products,
         "insecure_skip_verify": bool(resolved.get("insecure_skip_verify", False)),
+        "ftp_timeout_s": float(
+            resolved.get("ftp_timeout_s", DEFAULT_FTP_TIMEOUT_S)
+        ),
+        "download_retries": max(
+            1, int(resolved.get("download_retries", DEFAULT_DOWNLOAD_RETRIES))
+        ),
     }
 
 
@@ -353,11 +509,13 @@ def main(cfg: Mapping[str, Any] | None = None) -> int:
     try:
         if options["insecure_skip_verify"]:
             print("警告：本次连接已按授权跳过 TLS 证书校验", file=sys.stderr)
+        verify_certificate = not options["insecure_skip_verify"]
         ftp = connect(
             options["username"],
             password,
             options["host"],
-            verify_certificate=not options["insecure_skip_verify"],
+            verify_certificate=verify_certificate,
+            timeout=options["ftp_timeout_s"],
         )
         products = discover_products(
             ftp,
@@ -368,6 +526,13 @@ def main(cfg: Mapping[str, Any] | None = None) -> int:
             options["end"],
             options["products"],
         )
+        if not products:
+            print(
+                "失败: 指定日期范围内未找到任何可下载产品"
+                f"（{options['start'].isoformat()} ~ {options['end'].isoformat()}）",
+                file=sys.stderr,
+            )
+            return 1
         output_root: Path = options["output_root"]
         for product in products:
             doy = product.day.timetuple().tm_yday
@@ -382,22 +547,24 @@ def main(cfg: Mapping[str, Any] | None = None) -> int:
                     continue
                 except ProductFormatError:
                     target.unlink()
-            # 下载到临时目录，标准化后自动删除原始压缩包
-            with tempfile.TemporaryDirectory(prefix="swarm_dl_") as tmp_dir:
-                raw_path = Path(tmp_dir) / PurePosixPath(product.remote_path).name
-                print(f"下载 {product.remote_path}")
-                download_file(ftp, product.remote_path, raw_path)
-                normalise_product(raw_path, target, product.kind)
+            ftp = _download_product_with_retry(
+                ftp,
+                username=options["username"],
+                password=password,
+                host=options["host"],
+                verify_certificate=verify_certificate,
+                timeout=options["ftp_timeout_s"],
+                retries=options["download_retries"],
+                remote_path=product.remote_path,
+                target=target,
+                kind=product.kind,
+            )
             print(f"生成 {target}")
     except all_errors + (OSError, ProductFormatError, RuntimeError) as error:
-        print(f"失败: {error}", file=sys.stderr)
+        print(f"失败: {_format_error(error)}", file=sys.stderr)
         return 1
     finally:
-        if ftp is not None:
-            try:
-                ftp.quit()
-            except all_errors:
-                pass
+        _close_ftp_quietly(ftp)
     return 0
 
 
